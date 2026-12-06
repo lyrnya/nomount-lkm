@@ -1,0 +1,167 @@
+name: Build NoMount Android 12 5.10
+
+on:
+  workflow_dispatch:
+    inputs:
+      symvers_url:
+        description: Optional HTTPS URL for Module.symvers from the target kernel build
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    outputs:
+      kernel_sha: ${{ steps.module.outputs.kernel_sha }}
+      nomount_sha: ${{ steps.module.outputs.nomount_sha }}
+      kernel_release: ${{ steps.module.outputs.kernel_release }}
+      symbol_versions: ${{ steps.module.outputs.symbol_versions }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Install kernel build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            bc binutils-aarch64-linux-gnu binutils-arm-linux-gnueabi bison build-essential \
+            curl flex kmod libelf-dev libssl-dev libtinfo5 lz4 zstd
+
+      - name: Build and verify LKM
+        id: module
+        env:
+          SYMVERS_URL: ${{ inputs.symvers_url }}
+        run: |
+          set -euo pipefail
+
+          scratch="$(mktemp -d "${RUNNER_TEMP}/nomount-build.XXXXXXXX")"
+          trap 'rm -rf -- "$scratch"' EXIT
+
+          download() {
+            curl --fail --silent --show-error --location --retry 3 "$1"
+          }
+
+          kernel_repo=cyberknight777/dragonheart_kernel_motorola_cancunf
+          kernel="$scratch/kernel"
+          out="$scratch/out"
+          clang="$scratch/clang"
+          mkdir -p "$out" "$clang"
+
+          git clone --depth=1 --single-branch --no-tags --branch android12-5.10 \
+            "https://github.com/$kernel_repo.git" "$kernel"
+          kernel_sha="$(git -C "$kernel" rev-parse HEAD)"
+
+          # Use upstream setup.sh with a shallow checkout and no tag fetch.
+          download 'https://raw.githubusercontent.com/maxsteeel/nomount/refs/heads/dev/kernel/setup.sh' > "$scratch/nomount-setup.upstream"
+          grep -Fxq '        git clone "$REPO_URL" "$REPO_DIR"' "$scratch/nomount-setup.upstream"
+          grep -Fxq '    git fetch --all --tags --quiet' "$scratch/nomount-setup.upstream"
+          sed -e 's|git clone "$REPO_URL" "$REPO_DIR"|git clone --depth=1 --single-branch --no-tags --branch dev "$REPO_URL" "$REPO_DIR"|' \
+            -e 's|git fetch --all --tags --quiet|:|' \
+            "$scratch/nomount-setup.upstream" > "$scratch/nomount-setup.sh"
+          (cd "$kernel" && bash "$scratch/nomount-setup.sh" dev)
+          [[ "$(git -C "$kernel/NoMount" rev-parse --is-shallow-repository)" == true ]]
+          module_src="$kernel/fs/nomount"
+          test -f "$module_src/Makefile"
+          nomount_sha="$(git -C "$kernel/NoMount" rev-parse HEAD)"
+          echo "DragonHeart: $kernel_sha"
+          echo "NoMount: $nomount_sha"
+
+          # Use the same Android Clang distribution as DragonHeart's kramel.sh.
+          clang_revision=54220fd601050b350b2af7adc913089ebf0e7aed
+          clang_archive="$scratch/clang-r416183b.tar.gz"
+          clang_repo=LineageOS/android_prebuilts_clang_kernel_linux-x86_clang-r416183b
+          curl --fail --silent --show-error --location --retry 3 --retry-all-errors \
+            --output "$clang_archive" "https://codeload.github.com/$clang_repo/tar.gz/$clang_revision"
+          tar -xzf "$clang_archive" --strip-components=1 -C "$clang"
+          "$clang/bin/clang" --version
+
+          # Match the device build's config and version suffix.
+          version="$(sed -n 's/^ver=//p' "$kernel/version")"
+          [[ -n "$version" ]]
+          kmake=(
+            make -C "$kernel" O="$out" ARCH=arm64 LLVM="$clang/bin/" LLVM_IAS=1
+            CROSS_COMPILE=aarch64-linux-gnu- CROSS_COMPILE_COMPAT=arm-linux-gnueabi-
+            KCFLAGS=-D__ANDROID_COMMON_KERNEL__ LOCALVERSION=
+          )
+          "${kmake[@]}" dragonheart_defconfig
+          "$kernel/scripts/config" --file "$out/.config" --set-str LOCALVERSION "-DragonHeart-$version"
+          # setup.sh registers the Kconfig entry. Keep NoMount out of vmlinux.
+          "$kernel/scripts/config" --file "$out/.config" --disable NOMOUNT
+          "${kmake[@]}" olddefconfig
+          grep -qx '# CONFIG_NOMOUNT is not set' "$out/.config"
+          grep -qx 'CONFIG_MODULES=y' "$out/.config"
+
+          jobs="$(nproc)"
+          "${kmake[@]}" -j"$jobs" modules_prepare
+          kernel_release="$(cat "$out/include/config/kernel.release")"
+
+          symbol_versions="No Module.symvers supplied"
+          if [[ -n "$SYMVERS_URL" ]]; then
+            curl --proto '=https' --proto-redir '=https' --fail --silent --show-error \
+              --location --retry 3 -- "$SYMVERS_URL" > "$out/Module.symvers"
+            # An actual kernel symbol table should include vmlinux's module_layout CRC.
+            awk '$2 == "module_layout" && $3 == "vmlinux" { found = 1 }
+                 END { exit !found }' "$out/Module.symvers"
+            symbol_versions="Used supplied Module.symvers"
+          fi
+
+          # Build NoMount through Kbuild as an external, loadable module.
+          "${kmake[@]}" -j"$jobs" M="$module_src" CONFIG_NOMOUNT=m modules
+          asset="$GITHUB_WORKSPACE/dist/nomount-android12-5.10.ko"
+          install -Dm644 "$module_src/nomount.ko" "$asset"
+          "$clang/bin/llvm-readelf" -h "$asset" | grep -E 'Machine: *AArch64'
+          vermagic="$(modinfo -F vermagic "$asset")"
+          [[ "${vermagic%% *}" == "$kernel_release" ]]
+          if grep -qx 'CONFIG_MODVERSIONS=y' "$out/.config"; then
+            [[ " $vermagic " == *" modversions "* ]]
+          fi
+          echo "Module vermagic: $vermagic"
+
+          {
+            printf 'kernel_sha=%s\n' "$kernel_sha"
+            printf 'nomount_sha=%s\n' "$nomount_sha"
+            printf 'kernel_release=%s\n' "$kernel_release"
+            printf 'symbol_versions=%s\n' "$symbol_versions"
+          } >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: nomount-android12-5.10
+          path: dist/nomount-android12-5.10.ko
+          if-no-files-found: error
+
+  release:
+    needs: build
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: nomount-android12-5.10
+          path: dist
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          KERNEL_SHA: ${{ needs.build.outputs.kernel_sha }}
+          NOMOUNT_SHA: ${{ needs.build.outputs.nomount_sha }}
+          KERNEL_RELEASE: ${{ needs.build.outputs.kernel_release }}
+          SYMBOL_VERSIONS: ${{ needs.build.outputs.symbol_versions }}
+        run: |
+          tag="nomount-android12-5.10-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          gh release create "$tag" dist/nomount-android12-5.10.ko \
+            --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title "NoMount Android 12 5.10 · $GITHUB_RUN_NUMBER.$GITHUB_RUN_ATTEMPT" \
+            --notes-file - <<EOF
+          - DragonHeart (android12-5.10): \`$KERNEL_SHA\`
+          - NoMount (dev): \`$NOMOUNT_SHA\`
+          - Kernel release: \`$KERNEL_RELEASE\`
+          - Symbol versions: $SYMBOL_VERSIONS
+          EOF
